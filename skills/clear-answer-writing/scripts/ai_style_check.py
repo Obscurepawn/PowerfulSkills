@@ -1,20 +1,13 @@
 #!/usr/bin/env python3
-"""对中文 Markdown 长文做 AI 写作痕迹的剂量检查。
+"""检查中文、英文及混排文稿里值得复核的表达，报告行号，不修改文件。
 
-只统计正文：跳过 front matter、代码块、$$ 公式、表格、图片、HTML 锚点和链接定义。
-输出每项指标、阈值和命中行号，供改稿时逐条处理。指标是线索，不是判决：
-超阈值说明“密度可疑”，具体是否要改由写作者按 SKILL.md 判断。
-
-用法：
-    python3 ai_style_check.py article.md            # 人读报告
-    python3 ai_style_check.py article.md --json     # 机器读
-    python3 ai_style_check.py article.md --max-hits 20
-退出码：0 = 无超标项；1 = 有超标项；2 = 输入错误。
+输入为 UTF-8 文本或 Markdown。用 - 读取标准输入，--json 保留全部证据和统计。
+退出码：0 无提示，1 有提示，2 输入错误。
 """
 
 import argparse
-import json
 import math
+import json
 import re
 import statistics
 import sys
@@ -29,16 +22,24 @@ NEGATION_CAVEAT = re.compile(
 HEDGE = re.compile(r"可能|通常|往往|一般来说|一般会|某些|在一定程度上|某种程度上|视情况")
 DIRECTIVE = re.compile(r"应当|应该|(?<![对反适响供相])应(?![用答对该当])|必须|需要|要先|务必")
 DISCLAIMER = re.compile(
-    r"(示例|假设|示意|演示|说明用|举例)[^。；\n]{0,30}(不是|并非|不代表|而非|不属于)[^。；\n]{0,20}"
+    r"(示例|假设|示意|演示|说明用|举例)[^。；\n]{0,30}?(不是|并非|不代表|而非|不属于)[^。；\n]{0,20}?"
     r"(实测|测量|测得|目标|结果|基准|硬件)|"
     r"(不是|并非)[^。；\n]{0,12}(实测|测量结果|性能目标)|尚未[^。；\n]{0,10}(实机|实测|验证)"
 )
-DISTINGUISH = re.compile(r"分清|分开|区分|两个问题|不同的问题|几个独立问题|三个独立问题|两种能力")
-META = re.compile(
-    r"本文|本章|本节|前面已经|前文已经|上文|接下来|下面(先|再|来)?(介绍|讲|看|说明)|"
-    r"回到开头|现在可以回到"
+DISTINGUISH = (
+    r"区分(?!大小写|一下|开来)|"
+    r"(?:先|要|需要|有必要|值得)(?:把.{1,12})?(?:分清|区分开来|区分一下|分开看)|"
+    r"(?:这|那|它们)(?:其实|本来)?是(?:两个|几个|三个)(?:不同的|独立的)?问题"
 )
-NOT_A_BUT_B = re.compile(r"不是[^。；，\n]{1,25}，?而是|不仅[^。；\n]{1,25}(更|还|也)")
+META = (
+    r"(?<![\u4e00-\u9fff])(?:本文|本章|本节|上文|前文)(?:将|会|已|中|主要|介绍|讨论|提到|说明|回顾)|"
+    r"前面已经|接下来(?:我们|将|先|再|来)|下面(?:先|再|来)?(?:介绍|讲|看|说明)|"
+    r"回到开头|现在可以回到|\bin this (?:article|section|chapter)\b"
+)
+NOT_A_BUT_B = (
+    r"不是[^。；，\n]{1,25}，?而是|不仅[^。；\n]{1,25}(?:更|还|也)|"
+    r"\bnot (?:only |just )?[^.!?\n]{1,65}\bbut\b"
+)
 SUMMARY_TAIL = re.compile(
     r"^(因此|所以|总之|总的来说|综上|这样|也就是说|换句话说|可见|由此)|"
     r"就不会|才(能|有|足以)|取决于[^。]*不取决于|这也解释了"
@@ -54,12 +55,11 @@ HEADING_OPENER = re.compile(
     r"^(如何|怎么|怎样|为什么|为何|什么是|什么|何时|哪里|哪些|要不要|能不能|是否|不要|避免|"
     r"[A-Za-z0-9_+-]+|[先再从用在把让以按对将由当靠借随不别少多只每])"
 )
-FENCE_OPEN = re.compile(r"^(`{3,}|~{3,})")
 LIST_MARKER = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 
 
 def is_conclusion_heading(title):
-    """纯问句标题不算结论式（问句标题是推荐写法）；其余逗号断开的长标题或含结论词的标题算结论式。"""
+    """纯问句标题不算结论式；其余逗号断开的长标题或含结论词的标题算结论式。"""
     if title.rstrip().endswith(("？", "?")):
         return False
     if "，" in title:
@@ -79,31 +79,62 @@ HEADING_NUM_PREFIX = re.compile(r"^[\d.]+\s*")
 
 SENT_SPLIT = re.compile(r"(?<=[。！？；])")
 
-# ---- 阈值（每千个非空白正文字符） -------------------------------------------
-# 用一篇典型“AI 技术长文”校准：该文否定限定 3.2/千字、指令 5.7/千字、
-# 平均 335 字一个标题。阈值取明显低于它、又不至于误伤正常技术文的位置。
-THRESHOLDS = {
-    "negation_per_k": 1.5,
-    "hedge_per_k": 1.8,
-    "directive_per_k": 3.5,
-    "caveat_tail_ratio": 0.20,     # 以否定/限定句收尾的段落占比
-    "disclaimer_count": 1,         # “这是示例不是实测”类声明，全文最多 1 次
-    "distinguish_count": 4,        # 短中篇保底上限；长文按千字密度线性放宽
-    "meta_count": 3,
-    "not_a_but_b_count": 3,
-    "chars_per_heading_min": 600,  # 平均每个标题覆盖的字数下限
-    "heading_conclusion_ratio": 0.35,
-    "heading_same_prefix": 3,      # 同一起首词/句式的标题数上限
-    "section_summary_ratio": 0.30, # 以总结句收尾的小节占比
+# 明确的措辞才给提示。情态、第一人称、标题密度和段落等数据仅作对照。
+# 格式为（提示名称、建议、匹配模式、仅计数而不提示的次数）。
+RULES = {
+    "jargon_count": (
+        "抽象说法", "原文里有具体的动作或结果吗？",
+        r"赋能|抓手|拉通|形成闭环|打造闭环|底层逻辑|降本增效|全链路打通|价值闭环|"
+        r"(?<![a-z])(?:leverage synergies|drive alignment|move the needle|"
+        r"unlock (?:the )?(?:full )?potential|best[- ]in[- ]class|game[- ]chang(?:er|ing)|"
+        r"seamless(?:ly)? integrat(?:e|es|ion)|actionable insights)(?![a-z])", 0),
+    "padding_count": (
+        "冗长表达", "用更短的说法能保留原意吗？",
+        r"(?:进行|开展)(?:了|一次|进一步的)?(?:相应的|相关的|必要的)?"
+        r"(?:分析|调整|优化|检查|排查|测试|配置|重试|评估|验证|处理|修改|确认|讨论)(?:操作|工作)?|"
+        r"(?<![a-z])(?:in order to|due to the fact that|for the purpose of|"
+        r"at this point in time|(?:perform(?:s|ed)?|conduct(?:s|ed)?|carr(?:y|ies|ied) out) (?:an? |the )?"
+        r"(?:analysis|evaluation|assessment|review|investigation|retry) of|make (?:a |the )?decision to)(?![a-z])", 0),
+    "boilerplate_count": (
+        "固定开场或过渡", "省去这句铺垫，读者还能跟上吗？",
+        r"这是一个(?:非常|很)?好的问题|值得(?:一提|注意|强调)的是|需要(?:特别)?指出的是|"
+        r"在当今.{0,12}(?:时代|世界)|让我们(?:一起|来)?(?:深入|一探)|"
+        r"(?<![a-z])(?:great question[!.]|let['’]s (?:dive|delve) (?:into|in)|"
+        r"it(?:['’]s| is) (?:important to (?:note|remember)|worth (?:noting|mentioning)) that|"
+        r"in today['’]s (?:fast[- ]paced|rapidly (?:changing|evolving))|"
+        r"without further ado|as an ai language model|hope this helps[!.])(?![a-z])", 0),
+    "blanket_caveat_count": (
+        "笼统的限定", "能否说明哪些条件会改变判断？",
+        r"仅供参考|不能一概而论|具体.{0,6}以实际情况为准|因人而异|视具体情况而定|"
+        r"(?<![a-z])(?:your mileage may vary|results may vary|"
+        r"it depends on (?:the |your )?(?:specific |individual )?(?:situation|circumstances)|"
+        r"there is no one[- ]size[- ]fits[- ]all (?:answer|solution))(?![a-z])", 0),
+    "repeated_caveat_count": (
+        "重复限定", "这些限制适用的范围相同吗？相同就考虑合并。",
+        r"(?:但|不过|然而)?这(?:也|并|当然|却){0,2}(?:不代表|不意味着|不能说明|不等于)|"
+        r"(?<![a-z])this (?:does not|doesn['’]t) (?:necessarily )?(?:mean|imply|guarantee)(?![a-z])", 1),
+    "stacked_hedge_count": (
+        "重复表达不确定性", "保留一个词能表达原来的把握程度吗？",
+        r"(?:似乎|或许|也许|大概)(?:还|也)?可能|可能(?:大概|也许|或许)|"
+        r"(?<![a-z])(?:(?:may|might|could) (?:possibly|potentially)|"
+        r"(?:perhaps|possibly) (?:may|might|could))(?![a-z])", 0),
+    "disclaimer_count": ("重复声明", "这些小节是否需要独立阅读？", DISCLAIMER.pattern, 1),
+    "distinguish_count": ("反复预告区别", "能直接写出差别吗？", DISTINGUISH, 4),
+    "meta_count": ("频繁预告和回顾", "哪些话能帮助读者找到内容？", META, 3),
+    "not_a_but_b_count": (
+        "反复对比", "两种说法的差别会影响理解吗？",
+        NOT_A_BUT_B, 3),
 }
+THRESHOLDS = {name: spec[3] for name, spec in RULES.items()}
+PATTERNS = {name: re.compile(spec[2], re.I) for name, spec in RULES.items()}
 
+
+THRESHOLDS["heading_same_prefix"] = 3
 COUNT_PER_K_RATES = {
     "distinguish_count": 1.0,
     "meta_count": 0.8,
     "not_a_but_b_count": 0.8,
 }
-
-MIN_CHARS_FOR_DENSITY = 1500
 
 
 def effective_thresholds(chars):
@@ -114,10 +145,10 @@ def effective_thresholds(chars):
 
 
 def strip_non_prose(lines):
-    """返回 [(行号, 文本, 类型)]，类型为 prose / heading / blank；跳过代码块、公式、引用块与表格。"""
+    """提取常见 Markdown 正文，保留原行号。"""
     out = []
-    in_code = in_math = False
-    fence_char, fence_len = "", 0
+    fence = None
+    in_math = False
     start = 0
     if lines and lines[0].strip() == "---":
         for i in range(1, len(lines)):
@@ -127,25 +158,26 @@ def strip_non_prose(lines):
     for idx in range(start, len(lines)):
         raw = lines[idx]
         s = raw.strip()
-        if in_code:
-            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", s):
-                in_code = False
-            continue
-        fence_match = FENCE_OPEN.match(s)
-        if fence_match:
-            in_code = True
-            fence_char = fence_match.group(1)[0]
-            fence_len = len(fence_match.group(1))
-            continue
-        if s == "$$":
-            in_math = not in_math
+        if fence:
+            if re.fullmatch(re.escape(fence[0]) + r"{%d,}" % len(fence), s):
+                fence = None
             continue
         if in_math:
+            if s == "$$":
+                in_math = False
             continue
+        marker = re.match(r"^(?:[-+*]\s+|\d+[.)]\s+)?(`{3,}|~{3,})", s)
+        if marker or s == "$$":
+            fence = marker.group(1) if marker else None
+            in_math = marker is None
+            out.append((idx + 1, "", "blank"))
+            continue
+        if re.fullmatch(r"#{1,3}\s+(?:参考资料|参考文献|References)\s*#*", s, re.I):
+            break
         if s.startswith("$$") and s.endswith("$$") and len(s) > 4:
             continue
-        if (not s or s.startswith(">") or s.startswith("|") or s.startswith("![")
-                or s.startswith("<a ") or re.match(r"^\[[^\]]+\]:\s*\S+", s) or s in ("---", "***")):
+        if not s or s.startswith(">") or s.startswith("|") or s.startswith("![") or s.startswith("<a ") \
+                or re.match(r"^\[[^\]]+\]:\s*\S+", s) or s in ("---", "***"):
             out.append((idx + 1, "", "blank"))
             continue
         m = HEADING.match(s)
@@ -159,10 +191,11 @@ def strip_non_prose(lines):
             s = LIST_MARKER.sub("", s, count=1).strip()
             if not s:
                 continue
-        text = re.sub(r"`[^`]*`", "X", s)            # 行内代码
+        text = re.sub(r"(`+).+?\1", " ", s)
         text = re.sub(r"\[([^\]]*)\]\[[^\]]*\]", r"\1", text)  # 引用式链接
         text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
         text = re.sub(r"\$[^$]+\$", "X", text)
+        text = re.sub(r"https?://[^\s<>（）)\u4e00-\u9fff]+", " ", text)
         out.append((idx + 1, text, "prose"))
     return out
 
@@ -188,26 +221,18 @@ def sentences(text):
     return [x for x in SENT_SPLIT.split(text) if x.strip()]
 
 
-def hits(items, pattern):
-    res = []
-    for ln, text, kind in items:
-        if kind != "prose":
-            continue
-        n = len(pattern.findall(text))
-        if n:
-            res.append((ln, n, text))
-    return res
+def matches(text, key):
+    """具体的示例声明只报一次，同行其他限定仍单独检查。"""
+    if key == "repeated_caveat_count":
+        text = DISCLAIMER.sub(lambda m: " " * len(m.group()), text)
+    return PATTERNS[key].finditer(text)
 
 
 def analyze(path):
-    lines = Path(path).read_text(encoding="utf-8").splitlines()
-    # 参考资料之后不计入
-    for i, l in enumerate(lines):
-        if re.match(r"^#{1,3}\s*(参考资料|参考文献|References)", l.strip()):
-            lines = lines[:i]
-            break
+    source = sys.stdin.read() if str(path) == "-" else Path(path).read_text(encoding="utf-8-sig")
+    lines = source.lstrip("\ufeff").splitlines()
     items = strip_non_prose(lines)
-    prose = "".join(t for _, t, k in items if k == "prose")
+    prose = "\n".join(t for _, t, k in items if k == "prose")
     chars = len(re.sub(r"\s", "", prose))
     k = max(chars / 1000, 0.001)
     paras = paragraphs(items)
@@ -255,18 +280,12 @@ def analyze(path):
     para_lens = [len(p) for _, p in long_paras]
     cv = round(statistics.pstdev(para_lens) / statistics.mean(para_lens), 2) if len(para_lens) > 2 else None
 
-    disclaimer = hits(items, DISCLAIMER)
-
     m = {
         "chars": chars,
         "negation_per_k": per_k(NEGATION_CAVEAT),
         "hedge_per_k": per_k(HEDGE),
         "directive_per_k": per_k(DIRECTIVE),
         "caveat_tail_ratio": tail_ratio,
-        "disclaimer_count": len(disclaimer),
-        "distinguish_count": len(DISTINGUISH.findall(prose)),
-        "meta_count": len(META.findall(prose)),
-        "not_a_but_b_count": len(NOT_A_BUT_B.findall(prose)),
         "headings": len(headings),
         "chars_per_heading": round(chars / max(len(headings), 1)),
         "heading_conclusion_ratio": round(len(concl) / max(len(headings), 1), 2),
@@ -277,69 +296,32 @@ def analyze(path):
         "paragraph_length_cv": cv,
     }
 
+    limits = effective_thresholds(chars)
     flags = []
-    density_keys = {"negation_per_k", "hedge_per_k", "directive_per_k", "caveat_tail_ratio",
-                    "chars_per_heading", "heading_conclusion_ratio", "section_summary_ratio"}
-    short = chars < MIN_CHARS_FOR_DENSITY
-
-    def over(key, value, limit, msg, evidence):
-        if short and key in density_keys:
-            return  # 短文本一两处命中就会让密度失真，只看计数类指标
-        flags.append({"metric": key, "value": value, "limit": limit, "advice": msg, "evidence": evidence})
-
-    T = effective_thresholds(chars)
-    if m["negation_per_k"] > T["negation_per_k"]:
-        over("negation_per_k", m["negation_per_k"], T["negation_per_k"],
-             "否定式限定过密：只留读者真会踩的坑，其余删除或并入一处“常见误区”。",
-             [(ln, t) for ln, _, t in hits(items, NEGATION_CAVEAT)])
-    if m["hedge_per_k"] > T["hedge_per_k"]:
-        over("hedge_per_k", m["hedge_per_k"], T["hedge_per_k"],
-             "模糊情态过密：有依据就直接下判断；真正的条件写成“在 X 时”，不要用“可能/通常”兜底。",
-             [(ln, t) for ln, _, t in hits(items, HEDGE)])
-    if m["directive_per_k"] > T["directive_per_k"]:
-        over("directive_per_k", m["directive_per_k"], T["directive_per_k"],
-             "指令口吻过密：把一部分“应/需要/必须”改写成“否则会……”，讲后果而不是下命令。",
-             [(ln, t) for ln, _, t in hits(items, DIRECTIVE)])
-    if m["caveat_tail_ratio"] > T["caveat_tail_ratio"]:
-        over("caveat_tail_ratio", m["caveat_tail_ratio"], T["caveat_tail_ratio"],
-             "太多段落以限定句收尾：让段落停在事实、结论或具体后果上。", tail_hits)
-    if m["disclaimer_count"] > T["disclaimer_count"]:
-        over("disclaimer_count", m["disclaimer_count"], T["disclaimer_count"],
-             "“这是示例/假设，不是实测”重复声明：全文开头统一说一次，正文删掉。",
-             [(ln, t) for ln, _, t in disclaimer])
-    if m["distinguish_count"] > T["distinguish_count"]:
-        over("distinguish_count", m["distinguish_count"], T["distinguish_count"],
-             "反复表演“要分清 X 和 Y”：直接写出两者差在哪里，不预告“这是两个问题”。",
-             [(ln, t) for ln, _, t in hits(items, DISTINGUISH)])
-    if m["meta_count"] > T["meta_count"]:
-        over("meta_count", m["meta_count"], T["meta_count"],
-             "元叙述过多（本文/前面已经/接下来）：删掉预告和回顾，直接进入内容。",
-             [(ln, t) for ln, _, t in hits(items, META)])
-    if m["not_a_but_b_count"] > T["not_a_but_b_count"]:
-        over("not_a_but_b_count", m["not_a_but_b_count"], T["not_a_but_b_count"],
-             "“不是 A 而是 B / 不仅…更…”过多：只在纠正真实误解时用。",
-             [(ln, t) for ln, _, t in hits(items, NOT_A_BUT_B)])
-    if m["headings"] >= 4 and m["chars_per_heading"] < T["chars_per_heading_min"]:
-        over("chars_per_heading", m["chars_per_heading"], T["chars_per_heading_min"],
-             "标题过密：合并相邻小节，长文控制在每 600–1200 字一个标题。", headings)
-    if m["headings"] >= 4 and m["heading_conclusion_ratio"] > T["heading_conclusion_ratio"]:
-        over("heading_conclusion_ratio", m["heading_conclusion_ratio"], T["heading_conclusion_ratio"],
-             "结论句式标题过多：标题写对象或问题，结论留给正文。", concl)
-    if m["heading_same_prefix"] > T["heading_same_prefix"]:
-        over("heading_same_prefix", m["heading_same_prefix"], T["heading_same_prefix"],
-             f"{m['heading_same_prefix']} 个标题以“{worst_prefix[0]}”开头：句式重复，换掉多数。",
-             worst_prefix[1])
-    if m["section_summary_ratio"] > T["section_summary_ratio"]:
-        over("section_summary_ratio", m["section_summary_ratio"], T["section_summary_ratio"],
-             "小节结尾总结句过多：读者已懂的复述直接删；要留就换成一个具体的坑或可执行建议。",
-             summary_hits)
-    notes = []
-    if short:
-        notes.append(f"正文仅 {chars} 字（< {MIN_CHARS_FOR_DENSITY}），密度和比例类指标不判定，只检查计数类指标。")
-    if chars > 5000 and m["first_person_count"] == 0:
-        notes.append("全文没有“我”：看不出作者。若有真实经历/实测，可在关键处用第一人称写两三句；没有就不要编。")
-    if cv is not None and cv < 0.35 and len(para_lens) > 15:
-        notes.append(f"段落长度变异系数 {cv}，段落长短过于均匀：重要处展开，次要处一两句带过。")
+    for key in RULES:
+        evidence = []
+        count = 0
+        for ln, text, kind in items:
+            if kind != "prose":
+                continue
+            n = sum(1 for _ in matches(text, key))
+            if n:
+                evidence.append((ln, text))
+                count += n
+        m[key] = count
+        if count > limits[key]:
+            flags.append({"metric": key, "value": count, "limit": limits[key],
+                          "advice": RULES[key][1], "evidence": evidence})
+    # 相同的栏目名可在各章复用，只检查不同标题的起首词。
+    if len({title for _, title in worst_prefix[1]}) > limits["heading_same_prefix"]:
+        flags.append({"metric": "heading_same_prefix", "value": m["heading_same_prefix"],
+                      "limit": limits["heading_same_prefix"], "evidence": worst_prefix[1],
+                      "advice": "如果相同的开头方便读者查找，就保留。"})
+    notes = ["请结合上下文判断。保留必要的术语、限定和警告。"]
+    if re.search(r"[a-zA-Z]", prose):
+        notes.append("中英文都检查具体措辞。旧版每千字频率、段尾和人称统计只匹配中文，混排时不宜比较这些数值。")
+    if not chars:
+        notes.append("未提取到正文，请检查输入格式。")
     return m, flags, notes
 
 
@@ -349,42 +331,37 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--max-hits", type=int, default=8, help="每项最多列出的命中行数")
     a = ap.parse_args()
-    if not Path(a.file).is_file():
-        print(f"找不到文件：{a.file}", file=sys.stderr)
+    if a.max_hits < 0:
+        ap.error("--max-hits 不能为负数")
+    try:
+        m, flags, notes = analyze(a.file)
+    except (OSError, UnicodeError) as exc:
+        print(f"无法读取 {a.file}：{exc}", file=sys.stderr)
         return 2
-    m, flags, notes = analyze(a.file)
-    effective = effective_thresholds(m["chars"])
     if a.json:
-        print(json.dumps({"metrics": m, "thresholds": effective, "flags": flags, "notes": notes},
+        print(json.dumps({"metrics": m, "thresholds": effective_thresholds(m["chars"]), "flags": flags, "notes": notes},
                          ensure_ascii=False, indent=2))
         return 1 if flags else 0
-    print(f"# AI 写作痕迹检查：{a.file}")
-    print(f"正文 {m['chars']} 字，标题 {m['headings']} 个，“我” {m['first_person_count']} 次，“我们” {m['we_count']} 次\n")
-    print("| 指标 | 数值 | 阈值 |\n|---|---:|---:|")
-    labels = {
-        "negation_per_k": "否定式限定/千字", "hedge_per_k": "模糊情态/千字", "directive_per_k": "指令口吻/千字",
-        "caveat_tail_ratio": "以限定句收尾的段落占比", "disclaimer_count": "示例/未实测声明次数",
-        "distinguish_count": "“要分清”类表述", "meta_count": "元叙述", "not_a_but_b_count": "不是A而是B",
-        "chars_per_heading": "平均每标题字数(下限)", "heading_conclusion_ratio": "结论式标题占比",
-        "heading_same_prefix": "同起首词/句式标题数", "section_summary_ratio": "小节总结句收尾占比",
-    }
-    lim = dict(effective, chars_per_heading=effective["chars_per_heading_min"])
-    flagged = {f["metric"] for f in flags}
-    for key, label in labels.items():
-        mark = " ⚠" if key in flagged else ""
-        print(f"| {label} | {m[key]}{mark} | {lim[key]} |")
-    if not flags:
-        print("\n未发现超阈值项。阈值只覆盖可计数的模式，仍需按 SKILL.md 人工通读。")
+    print(f"正文 {m['chars']} 个非空白字符，共 {len(flags)} 类提示。")
     for f in flags:
-        print(f"\n## ⚠ {labels.get(f['metric'], f['metric'])}：{f['value']}（阈值 {f['limit']}）")
-        print(f["advice"])
-        for ln, t in f["evidence"][: a.max_hits]:
-            t = t if len(t) <= 70 else t[:68] + "…"
-            print(f"  - L{ln}: {t}")
-        if len(f["evidence"]) > a.max_hits:
-            print(f"  - ……另有 {len(f['evidence']) - a.max_hits} 处")
-    for n in notes:
-        print(f"\n- 提示：{n}")
+        key = f["metric"]
+        label = "标题开头重复" if key == "heading_same_prefix" else RULES[key][0]
+        print(f"\n{label}（{f['value']} 处）　{f['advice']}")
+        for ln, t in f["evidence"][:a.max_hits]:
+            if key == "heading_same_prefix":
+                print(f"  L{ln}  {t}")
+                continue
+            match = next(matches(t, key))
+            left, right = max(0, match.start() - 25), match.end() + 40
+            snippet = ("…" if left else "") + t[left:right] + ("…" if len(t) > right else "")
+            print(f"  L{ln}  {snippet}")
+        remaining = len(f["evidence"]) - a.max_hits
+        if remaining > 0:
+            print(f"  另有 {remaining} 行，可用 --json 查看。")
+    if not m["chars"]:
+        print(notes[-1])
+    elif flags:
+        print(notes[0])
     return 1 if flags else 0
 
 

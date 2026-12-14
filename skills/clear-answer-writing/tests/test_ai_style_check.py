@@ -17,7 +17,6 @@ class StyleCheckTests(unittest.TestCase):
         return path
 
     def test_comma_question_heading_is_not_flagged_as_conclusion(self):
-        # Recommended directly in references/long-form.md
         self.assertFalse(checker.is_conclusion_heading("中间隔了五台交换机，要比几只钟？"))
         self.assertTrue(checker.is_conclusion_heading("从一条行情到一笔订单，先标清测量边界"))
         self.assertTrue(checker.is_conclusion_heading("多台交换机不必然带来逐跳时钟比较"))
@@ -76,6 +75,27 @@ class StyleCheckTests(unittest.TestCase):
         self.assertGreater(m["chars"], 7000)
         self.assertEqual(m["distinguish_count"], 5)
         self.assertNotIn("distinguish_count", {f["metric"] for f in flags})
+
+    def test_bilingual_advice_preserves_modal_verbs_and_technical_terms(self):
+        doc = self.write_doc(
+            "字段名区分大小写。请打开文本文件。必须记录可能的错误。\n" * 6
+            + "The service must wait. The request may have failed.\n"
+            + "This might possibly fail.\n通过拉通各方赋能团队。\n"
+        )
+        _, flags, _ = checker.analyze(doc)
+        lines = {f["metric"]: [n for n, _ in f["evidence"]] for f in flags}
+        self.assertEqual(lines, {"stacked_hedge_count": [8], "jargon_count": [9]})
+
+    def test_disclaimer_does_not_trigger_duplicate_warning(self):
+        doc = self.write_doc("这是示例，这不代表实测结果。\n" * 2)
+        _, flags, _ = checker.analyze(doc)
+        self.assertEqual([f["metric"] for f in flags], ["disclaimer_count"])
+
+    def test_independent_caveats_on_same_line_are_preserved(self):
+        doc = self.write_doc("这是示例，这不代表实测结果。但这不代表现场一定失败。\n" * 2)
+        metrics, _, _ = checker.analyze(doc)
+        self.assertEqual(metrics["disclaimer_count"], 2)
+        self.assertEqual(metrics["repeated_caveat_count"], 2)
 
 
 if __name__ == "__main__":
